@@ -1,4 +1,5 @@
-FROM node:26-alpine AS builder
+# Build JS and static assets natively to avoid running Vite under QEMU.
+FROM --platform=$BUILDPLATFORM node:26-alpine AS builder
 
 WORKDIR /usr/src/app
 
