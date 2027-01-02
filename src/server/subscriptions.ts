@@ -103,7 +103,8 @@ export class SubscriptionService {
 
   private async removeTorrent(api: QBittorrentApi, hash: string) {
     try {
-      return await api.removeTorrent(hash, true);
+      await api.removeTorrent(hash, true);
+      return true;
     } catch (error) {
       const message = (error as Error).message;
       if (message === 'Torrent not found') return true;

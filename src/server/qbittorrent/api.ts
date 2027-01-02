@@ -90,7 +90,7 @@ export class QBittorrentApi {
     return this.client.torrentFiles(hash);
   }
 
-  removeTorrent(hash: string, deleteFiles = false): Promise<boolean> {
+  removeTorrent(hash: string, deleteFiles = false) {
     return this.client.removeTorrent(hash, deleteFiles);
   }
 
