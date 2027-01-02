@@ -68,10 +68,12 @@ function resolveMoveJobMetadata(config: Awaited<ReturnType<typeof loadConfig>>, 
     ? config.subscriptions.find((current) => current.rss === job.subscriptionRss)
     : undefined;
 
-  if (!subscription) return job;
+  const publicJob = { ...job };
+  delete publicJob.leaseId;
+  if (!subscription) return publicJob;
 
   return {
-    ...job,
+    ...publicJob,
     title: subscription.title,
     folder: subscription.folder,
     season: subscription.season,

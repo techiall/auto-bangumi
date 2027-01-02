@@ -2,7 +2,13 @@ import { readAuthHeader } from './auth';
 
 const serverBaseUrl = process.env.API_BASE_URL ?? 'http://127.0.0.1:3001';
 
-const FORWARDED_REQUEST_HEADERS = ['accept', 'accept-language', 'content-type', 'authorization'] as const;
+const FORWARDED_REQUEST_HEADERS = [
+  'accept',
+  'accept-language',
+  'content-type',
+  'authorization',
+  'x-move-lease',
+] as const;
 
 export async function forwardApiRequest(request: Request) {
   const incoming = new URL(request.url);

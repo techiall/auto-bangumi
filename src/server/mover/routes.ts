@@ -4,27 +4,27 @@ import { pipeline } from 'node:stream/promises';
 import type { ReadableStream } from 'node:stream/web';
 import { logger } from '../config/logger.js';
 import { HttpError } from '../http-error.js';
-import { MoverJobService } from '../mover-jobs.js';
+import type { MoverJobService } from '../mover-jobs.js';
 
 export function registerMoverRoutes(app: express.Express, moverJobs: MoverJobService) {
-  app.get('/api/mover/jobs', (_request, response, next) => {
-    moverJobs.list().then((jobs) => response.json({ jobs }), next);
+  app.get('/api/mover/jobs', async (_request, response) => {
+    response.json({ jobs: await moverJobs.list() });
   });
 
-  app.post('/api/mover/jobs/claim', (request, response, next) => {
+  app.post('/api/mover/jobs/claim', async (request, response) => {
     const limit = Number(request.query.limit ?? 1);
-    moverJobs
-      .claim(Number.isInteger(limit) && limit > 0 ? Math.min(limit, 10) : 1)
-      .then((result) => response.json(result), next);
+    response.json(await moverJobs.claim(Number.isInteger(limit) && limit > 0 ? Math.min(limit, 10) : 1));
   });
 
-  app.post('/api/mover/jobs/:hash/complete', (request, response, next) => {
-    moverJobs.complete(request.params.hash, request.body).then((result) => response.json(result), next);
-  });
+  for (const action of ['renew', 'complete', 'fail'] as const) {
+    app.post(`/api/mover/jobs/:hash/${action}`, async (request, response) => {
+      response.json(await moverJobs[action](request.params.hash, request.body));
+    });
+  }
 
   app.get('/api/mover/jobs/:hash/source', async (request, response, next) => {
     try {
-      const source = await moverJobs.openSource(request.params.hash);
+      const source = await moverJobs.openSource(request.params.hash, request.get('X-Move-Lease'));
       if (
         source.status !== 200 ||
         source.headers.has('content-range') ||
@@ -49,9 +49,5 @@ export function registerMoverRoutes(app: express.Express, moverJobs: MoverJobSer
 
       next(error);
     }
-  });
-
-  app.post('/api/mover/jobs/:hash/fail', (request, response, next) => {
-    moverJobs.fail(request.params.hash, request.body).then((result) => response.json(result), next);
   });
 }

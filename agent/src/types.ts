@@ -1,7 +1,6 @@
 export interface AgentConfig {
   apiTimeoutMs: number;
   downloadServerUrl: string;
-  jobAttempts: number;
   jobLimit: number;
   libraryDisplayRoot: string;
   libraryRoot: string;
@@ -17,6 +16,7 @@ export interface ServerCredentials {
 
 export interface MoverJob {
   id: string;
+  leaseId: string;
   sourceUrl: string;
   sourceHeaders?: Record<string, string>;
   targetRelativePath: string;

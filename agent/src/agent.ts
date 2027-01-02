@@ -9,7 +9,6 @@ import type { ReadableStream } from 'node:stream/web';
 import { pathToFileURL } from 'node:url';
 import { basicAuthorizationHeader } from './auth.js';
 import { loadAgentConfig } from './config.js';
-import { fetchWithRetry } from './fetch-with-retry.js';
 import { formatBytes, formatInterval } from './format.js';
 import { logger } from './logger.js';
 import { runRecurringTask } from './task-runner.js';
@@ -19,64 +18,31 @@ export class MoveAgent {
   constructor(private readonly config: AgentConfig) {}
 
   async runOnce() {
-    const jobs = await this.claimJobs();
-    if (!jobs.length) return;
-
+    const { jobs } = await this.request<ClaimedJobs>(`/api/mover/jobs/claim?limit=${this.config.jobLimit}`);
     for (const job of jobs) {
-      await this.moveJobWithRetry(job).catch(async (error: unknown) => {
-        await this.reportFailure(job.id, (error as Error).message);
-      });
-    }
-  }
-
-  private async claimJobs() {
-    const response = await this.request<ClaimedJobs>(`/api/mover/jobs/claim?limit=${this.config.jobLimit}`, {
-      method: 'POST',
-    });
-    return response.jobs;
-  }
-
-  private async moveJobWithRetry(job: MoverJob) {
-    let lastError: unknown;
-
-    for (let attempt = 1; attempt <= this.config.jobAttempts; attempt += 1) {
       try {
         await this.moveJob(job);
-        return;
       } catch (error) {
-        lastError = error;
-        logger.warn(
-          `Move job ${job.id} attempt ${attempt}/${this.config.jobAttempts} failed: ${(error as Error).message}`,
-        );
+        logger.warn(`Move job ${job.id} failed: ${(error as Error).message}`);
       }
     }
-
-    throw lastError instanceof Error ? lastError : new Error('Move job failed.');
   }
 
   private async moveJob(job: MoverJob) {
-    const targetPath = safeJoin(this.config.libraryRoot, job.targetRelativePath);
-    const targetDirectory = path.dirname(targetPath);
-    const temporaryPath = createTemporaryPath(targetPath);
-    const displayTargetPath = this.displayPath(job.targetRelativePath);
+    if (!job.leaseId) throw new Error('Missing lease. Upgrade the server and agent together.');
+    let temporaryPath: string | undefined;
+    let displayTargetPath = job.targetRelativePath;
 
     try {
-      await fs.mkdir(targetDirectory, { recursive: true });
-      await cleanupTemporaryFiles(targetPath);
-
+      const targetPath = safeJoin(this.config.libraryRoot, job.targetRelativePath);
+      displayTargetPath = this.displayPath(job.targetRelativePath);
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
       const sourceUrl = new URL(job.sourceUrl, this.config.downloadServerUrl);
-      const response = await fetchWithRetry(
-        sourceUrl,
-        {
-          headers: {
-            ...this.authorizationHeaders(),
-            ...(job.sourceHeaders ?? {}),
-          },
-        },
-        2,
-        1000,
-        this.config.transferTimeoutMs,
-      );
+      const signal = AbortSignal.timeout(this.config.transferTimeoutMs);
+      const response = await fetch(sourceUrl, {
+        headers: { ...this.authorizationHeaders(), ...job.sourceHeaders, 'X-Move-Lease': job.leaseId },
+        signal,
+      });
       if (response.status !== 200 || response.headers.has('content-range') || !response.body) {
         await response.body?.cancel();
         throw new Error('Expected a complete download.');
@@ -86,45 +52,43 @@ export class MoveAgent {
       const progress = new MoveProgress(job, Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0);
       logger.info(`Moving ${formatJob(job)} to ${displayTargetPath}`);
 
+      temporaryPath = `${targetPath}.part-${randomUUID()}`;
       await pipeline(
         Readable.fromWeb(response.body as ReadableStream),
         progress.stream(),
         createWriteStream(temporaryPath, { flags: 'wx', mode: 0o644 }),
-        {
-          signal: AbortSignal.timeout(this.config.transferTimeoutMs),
-        },
+        { signal },
       );
       progress.finish();
+      await this.report(job, 'renew');
       await fs.rename(temporaryPath, targetPath);
     } catch (error) {
-      await fs.rm(temporaryPath, { force: true });
-      throw withWritableLibraryHint(error, displayTargetPath);
+      if (temporaryPath) await fs.rm(temporaryPath, { force: true }).catch((err: Error) => logger.warn(err.message));
+      const failure = withWritableLibraryHint(error, displayTargetPath) as Error;
+      await this.report(job, 'fail', { message: failure.message });
+      throw failure;
     }
 
-    await this.request(`/api/mover/jobs/${job.id}/complete`, {
-      method: 'POST',
-      body: JSON.stringify({ targetPath, displayTargetPath }),
-    });
-
-    logger.info(`Moved ${job.title} S${job.season}E${job.episode} to ${displayTargetPath}`);
+    // A lost acknowledgement must not turn a successful copy into a failure.
+    await this.report(job, 'complete', { displayTargetPath });
+    logger.info(`Moved ${formatJob(job)} to ${displayTargetPath}`);
   }
 
-  private reportFailure(id: string, message: string) {
-    logger.warn(`Move job ${id} failed: ${message}`);
-    return this.request(`/api/mover/jobs/${id}/fail`, {
-      method: 'POST',
-      body: JSON.stringify({ message }),
+  private report(job: MoverJob, action: 'renew' | 'complete' | 'fail', details: Record<string, string> = {}) {
+    return this.request(`/api/mover/jobs/${encodeURIComponent(job.id)}/${action}`, {
+      ...details,
+      leaseId: job.leaseId,
     });
   }
 
-  private async request<T = unknown>(pathName: string, init: RequestInit = {}): Promise<T> {
+  private async request<T = unknown>(pathName: string, body?: object): Promise<T> {
     const response = await fetch(new URL(pathName, this.config.downloadServerUrl), {
-      ...init,
-      signal: init.signal ?? AbortSignal.timeout(this.config.apiTimeoutMs),
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.config.apiTimeoutMs),
       headers: {
         'Content-Type': 'application/json',
         ...this.authorizationHeaders(),
-        ...(init.headers ?? {}),
       },
     });
 
@@ -168,31 +132,6 @@ function safeJoin(root: string, relativePath: string) {
   }
 
   return target;
-}
-
-function createTemporaryPath(targetPath: string) {
-  const uniqueSuffix = `${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
-  return `${targetPath}.part-${uniqueSuffix}`;
-}
-
-async function cleanupTemporaryFiles(targetPath: string) {
-  const targetDirectory = path.dirname(targetPath);
-  const targetFileName = path.basename(targetPath);
-  const entries = await fs.readdir(targetDirectory).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  });
-
-  await Promise.all(
-    entries
-      .filter((entry) => entry.startsWith(`${targetFileName}.part-`))
-      .map(async (entry) => {
-        const temporaryPath = path.join(targetDirectory, entry);
-        await fs.rm(temporaryPath, { force: true }).catch((error: unknown) => {
-          logger.warn(`Failed to remove stale temporary file ${temporaryPath}: ${(error as Error).message}`);
-        });
-      }),
-  );
 }
 
 function withWritableLibraryHint(error: unknown, displayTargetPath: string) {

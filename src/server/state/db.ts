@@ -52,6 +52,7 @@ export interface MoveJobRecord {
   updatedAt: string;
   attempts: number;
   error?: string;
+  leaseId?: string;
   leaseExpiresAt?: string;
 }
 
@@ -211,6 +212,7 @@ function ensureSchema(db: DatabaseSync) {
   `);
 
   migrateSchema(db);
+  if (!hasColumn(db, 'move_jobs', 'lease_id')) db.exec('ALTER TABLE move_jobs ADD COLUMN lease_id TEXT');
 }
 
 function readState(db: DatabaseSync): Data {
@@ -286,8 +288,8 @@ function writeState(db: DatabaseSync, data: Data) {
       INSERT INTO move_jobs (
         torrent, status, number, target_relative_path, source_remote_path,
         subscription_rss, title, folder, season, created_at, updated_at, attempts,
-        error, lease_expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        error, lease_expires_at, lease_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const [torrent, job] of Object.entries(normalized.moveJobs)) {
       insertMoveJob.run(
@@ -305,6 +307,7 @@ function writeState(db: DatabaseSync, data: Data) {
         job.attempts,
         job.error ?? null,
         job.leaseExpiresAt ?? null,
+        job.leaseId ?? null,
       );
     }
 
@@ -368,6 +371,7 @@ interface MoveJobRow {
   updated_at: string;
   attempts: number;
   error: string | null;
+  lease_id: string | null;
   lease_expires_at: string | null;
 }
 
@@ -424,6 +428,7 @@ function moveJobFromRow(row: MoveJobRow): [string, MoveJobRecord] {
       updatedAt: row.updated_at,
       attempts: row.attempts,
       ...(row.error ? { error: row.error } : {}),
+      ...(row.lease_id ? { leaseId: row.lease_id } : {}),
       ...(row.lease_expires_at ? { leaseExpiresAt: row.lease_expires_at } : {}),
     }),
   ];
@@ -502,6 +507,7 @@ function normalizeMoveJob(job: MoveJobRecord): MoveJobRecord {
     updatedAt: job.updatedAt ?? new Date(0).toISOString(),
     attempts: Number.isInteger(job.attempts) ? job.attempts : 0,
     ...(job.error ? { error: job.error } : {}),
+    ...(job.leaseId ? { leaseId: job.leaseId } : {}),
     ...(job.leaseExpiresAt ? { leaseExpiresAt: job.leaseExpiresAt } : {}),
   };
 }

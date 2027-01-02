@@ -6,6 +6,8 @@ Use this when the download box runs qBittorrent and the web UI, but the final me
 
 Use the root `compose.yaml` for single-machine deployments.
 
+When upgrading, stop the agent, update the server, then start the matching agent version. Each transfer requires a lease. The server allows five attempts per job before manual retry. `MOVE_AGENT_JOB_ATTEMPTS` is no longer used.
+
 ## Layout
 
 - `deploy/server/`: download machine. Runs qBittorrent and the web/API server.

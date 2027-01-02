@@ -1,12 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { loadConfig } from './config/app-config.js';
 import { buildFileServerUrl, fileServerAuthorizationHeaders, pickDownloadedFile } from './files/file-transfer.js';
 import { createLibraryTargetRelativePath } from './library/library-path.js';
 import { QBittorrentApi } from './qbittorrent/api.js';
 import { completeEpisode, withDb } from './state/db.js';
-import type { AppDb, MoveJob, MoveJobRecord } from './state/db.js';
+import type { DownloadedFile } from './files/types.js';
+import type { ActiveEpisodeRecord, AppDb, MoveJob, MoveJobRecord } from './state/db.js';
 import { resolveActiveEpisodeMetadata } from './state/episode-metadata.js';
 import { HttpError } from './http-error.js';
-import { fetchWithRetry } from './utils/fetch-with-retry.js';
 import type { MoverJobPayload } from './mover/types.js';
 
 const DEFAULT_LEASE_MS = envPositiveNumber('MOVE_JOB_LEASE_MS', 70 * 60 * 1000);
@@ -18,9 +19,7 @@ export class MoverJobService {
   async list() {
     const config = await loadConfig(this.dbPath);
     return withDb(this.dbPath, (db) =>
-      Promise.all(
-        Object.entries(db.data.moveJobs).map(([hash, job]) => this.toJob(config, hash, resolveMoveJob(config, job))),
-      ),
+      Object.entries(db.data.moveJobs).map(([hash, job]) => this.toJob(hash, resolveMoveJob(config, job))),
     );
   }
 
@@ -30,28 +29,44 @@ export class MoverJobService {
     const config = await loadConfig(this.dbPath);
     return withDb(this.dbPath, async (db) => {
       const now = new Date();
-      const jobs: MoverJobPayload[] = [];
+      const jobs: Array<MoverJobPayload & { leaseId: string }> = [];
+      let changed = false;
 
       for (const [hash, job] of Object.entries(db.data.moveJobs)) {
         if (jobs.length >= limit) break;
         if (!isClaimable(job, now)) continue;
 
-        job.status = 'moving';
-        job.attempts += 1;
+        changed = true;
         job.updatedAt = now.toISOString();
+        if (job.attempts >= MAX_MOVE_ATTEMPTS) {
+          failJob(job, 'Move lease expired.');
+          continue;
+        }
+        job.status = 'moving';
+        job.leaseId = randomUUID();
+        job.attempts += 1;
         job.leaseExpiresAt = new Date(now.getTime() + DEFAULT_LEASE_MS).toISOString();
         delete job.error;
-        jobs.push(await this.toJob(config, hash, resolveMoveJob(config, job)));
+        jobs.push({ ...this.toJob(hash, resolveMoveJob(config, job)), leaseId: job.leaseId });
       }
 
-      if (jobs.length) await db.write();
+      if (changed) await db.write();
       return { jobs };
+    });
+  }
+
+  async renew(hash: string, payload: unknown) {
+    return withDb(this.dbPath, async (db) => {
+      const job = this.requireLease(db, hash, payload);
+      job.leaseExpiresAt = new Date(Date.now() + DEFAULT_LEASE_MS).toISOString();
+      await db.write();
+      return { ok: true };
     });
   }
 
   async complete(hash: string, payload: unknown) {
     return withDb(this.dbPath, async (db) => {
-      const job = this.findJob(db, hash);
+      const job = this.requireLease(db, hash, payload);
       const targetPath = parseDisplayTargetPath(payload) || job.targetRelativePath;
 
       completeEpisode(db.data, hash, targetPath);
@@ -62,13 +77,8 @@ export class MoverJobService {
 
   async fail(hash: string, payload: unknown) {
     return withDb(this.dbPath, async (db) => {
-      const job = this.findJob(db, hash);
-      const now = new Date().toISOString();
-
-      job.status = job.attempts >= MAX_MOVE_ATTEMPTS ? 'failed' : 'ready';
-      job.error = parseErrorMessage(payload);
-      job.updatedAt = now;
-      delete job.leaseExpiresAt;
+      const job = this.requireLease(db, hash, payload);
+      failJob(job, parseErrorMessage(payload));
       await db.write();
 
       return { ok: true };
@@ -84,6 +94,7 @@ export class MoverJobService {
       job.attempts = 0;
       job.updatedAt = new Date().toISOString();
       delete job.error;
+      delete job.leaseId;
       delete job.leaseExpiresAt;
       await db.write();
 
@@ -96,31 +107,44 @@ export class MoverJobService {
     });
   }
 
-  async openSource(hash: string) {
+  async openSource(hash: string, leaseId?: string) {
     const config = await loadConfig(this.dbPath);
-    const job = await withDb(this.dbPath, (db) => ({ ...this.findJob(db, hash) }));
-    return fetchWithRetry(buildFileServerUrl(config.qbittorrent, job.sourceRemotePath), {
+    const job = await withDb(this.dbPath, (db) => this.requireLease(db, hash, { leaseId }));
+    return fetch(buildFileServerUrl(config.qbittorrent, job.sourceRemotePath), {
       headers: fileServerAuthorizationHeaders(config.qbittorrent.fileServer),
     });
   }
 
   async syncReadyJobs() {
     const config = await loadConfig(this.dbPath);
+    const pending = await withDb(this.dbPath, (db) =>
+      Object.entries(db.data.active).filter(([hash]) => {
+        const job = db.data.moveJobs[hash];
+        return !job || job.status === 'ready';
+      }),
+    );
+    if (!pending.length) return;
+
     const api = new QBittorrentApi(config.qbittorrent);
     const torrents = await api.torrentsByHash();
+    const ready: Array<{ hash: string; record: ActiveEpisodeRecord; downloadedFile: DownloadedFile }> = [];
+    for (const [hash, record] of pending) {
+      if (!torrents.get(hash)?.canMove()) continue;
+      const [rawTorrent, files] = await Promise.all([api.getTorrent(hash), api.torrentFiles(hash)]);
+      const downloadedFile = pickDownloadedFile(rawTorrent.raw.content_path as string, files);
+      ready.push({ hash, record, downloadedFile });
+    }
+
+    if (!ready.length) return;
     await withDb(this.dbPath, async (db) => {
-      let changed = false;
-
-      for (const [hash, record] of Object.entries(db.data.active)) {
-        if (db.data.moveJobs[hash]?.status === 'moving' || db.data.moveJobs[hash]?.status === 'failed') continue;
-
-        const torrent = torrents.get(hash);
-        if (!torrent?.canMove()) continue;
-
-        const activeEpisode = resolveActiveEpisodeMetadata(config, hash, record);
-        const rawTorrent = await api.getTorrent(hash);
-        const files = await api.torrentFiles(hash);
-        const downloadedFile = pickDownloadedFile(rawTorrent.raw.content_path as string, files);
+      for (const { hash, record, downloadedFile } of ready) {
+        const existing = db.data.moveJobs[hash];
+        if (db.data.active[hash] !== record || (existing && existing.status !== 'ready')) continue;
+        const activeEpisode = resolveActiveEpisodeMetadata(
+          { ...config, subscriptions: db.data.subscriptions },
+          hash,
+          record,
+        );
         const targetRelativePath = createLibraryTargetRelativePath({
           folder: activeEpisode.folder,
           season: activeEpisode.season,
@@ -141,15 +165,22 @@ export class MoverJobService {
                 folder: activeEpisode.folder,
                 season: activeEpisode.season,
               }),
-          createdAt: db.data.moveJobs[hash]?.createdAt ?? now,
+          createdAt: existing?.createdAt ?? now,
           updatedAt: now,
-          attempts: db.data.moveJobs[hash]?.attempts ?? 0,
+          attempts: existing?.attempts ?? 0,
+          error: existing?.error,
         };
-        changed = true;
       }
-
-      if (changed) await db.write();
+      await db.write();
     });
+  }
+
+  private requireLease(db: AppDb, hash: string, payload: unknown) {
+    const job = this.findJob(db, hash);
+    if (job.status !== 'moving' || !hasLiveLease(job, Date.now()) || job.leaseId !== toRecord(payload)?.leaseId) {
+      throw new HttpError(409, 'Move lease expired or replaced.');
+    }
+    return job;
   }
 
   private findJob(db: AppDb, hash: string) {
@@ -158,7 +189,7 @@ export class MoverJobService {
     return job;
   }
 
-  private toJob(config: Awaited<ReturnType<typeof loadConfig>>, hash: string, job: MoveJob): MoverJobPayload {
+  private toJob(hash: string, job: MoveJob): MoverJobPayload {
     return {
       id: hash,
       title: job.title,
@@ -187,10 +218,21 @@ function resolveMoveJob(config: Awaited<ReturnType<typeof loadConfig>>, job: Mov
   };
 }
 
+function failJob(job: MoveJobRecord, message: string) {
+  job.status = job.attempts >= MAX_MOVE_ATTEMPTS ? 'failed' : 'ready';
+  job.error = message;
+  job.updatedAt = new Date().toISOString();
+  delete job.leaseId;
+  delete job.leaseExpiresAt;
+}
+
+function hasLiveLease(job: MoveJobRecord, now: number) {
+  return !!job.leaseId && !!job.leaseExpiresAt && Date.parse(job.leaseExpiresAt) > now;
+}
+
 function isClaimable(job: MoveJobRecord, now: Date) {
   if (job.status === 'ready') return true;
-  if (job.status !== 'moving' || !job.leaseExpiresAt) return false;
-  return Date.parse(job.leaseExpiresAt) <= now.getTime();
+  return job.status === 'moving' && !hasLiveLease(job, now.getTime());
 }
 
 function parseDisplayTargetPath(payload: unknown) {

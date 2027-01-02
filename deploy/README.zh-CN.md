@@ -4,6 +4,8 @@
 
 单机部署优先使用根目录 `compose.yaml`。
 
+升级时先停止 agent，更新服务端后再启动同版本的 agent。每次传输都需要有效租约。服务端最多尝试 5 次，之后需手动重试。原有的 `MOVE_AGENT_JOB_ATTEMPTS` 不再生效。
+
 ## 目录
 
 - `deploy/server/`：下载机，运行 qBittorrent 和 Web/API server。
