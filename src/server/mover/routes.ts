@@ -25,6 +25,14 @@ export function registerMoverRoutes(app: express.Express, moverJobs: MoverJobSer
   app.get('/api/mover/jobs/:hash/source', async (request, response, next) => {
     try {
       const source = await moverJobs.openSource(request.params.hash);
+      if (
+        source.status !== 200 ||
+        source.headers.has('content-range') ||
+        source.headers.get('content-length') === '0'
+      ) {
+        await source.body?.cancel();
+        throw new HttpError(502, 'Expected a complete, non-empty download.');
+      }
       if (!source.body) throw new HttpError(502, 'Download source returned an empty body.');
 
       const contentType = source.headers.get('content-type');

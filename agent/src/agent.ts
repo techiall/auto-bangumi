@@ -15,7 +15,7 @@ import { logger } from './logger.js';
 import { runRecurringTask } from './task-runner.js';
 import type { AgentConfig, ClaimedJobs, MoverJob } from './types.js';
 
-class MoveAgent {
+export class MoveAgent {
   constructor(private readonly config: AgentConfig) {}
 
   async runOnce() {
@@ -77,7 +77,10 @@ class MoveAgent {
         1000,
         this.config.transferTimeoutMs,
       );
-      if (!response.body) throw new Error(`Source returned an empty body: ${sourceUrl.toString()}`);
+      if (response.status !== 200 || response.headers.has('content-range') || !response.body) {
+        await response.body?.cancel();
+        throw new Error('Expected a complete download.');
+      }
 
       const contentLength = Number(response.headers.get('content-length'));
       const progress = new MoveProgress(job, Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0);
@@ -224,6 +227,11 @@ class MoveProgress {
   }
 
   finish() {
+    if (!this.transferredBytes || (this.totalBytes && this.transferredBytes !== this.totalBytes)) {
+      throw new Error(
+        `Incomplete download: received ${this.transferredBytes} bytes, expected ${this.totalBytes || 'nonzero'}.`,
+      );
+    }
     this.log(true);
   }
 
